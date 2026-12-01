@@ -1,6 +1,9 @@
+mod state;
+
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
 use repeat_after_me::{Engine, LooperUi, MidiEvent, Shared, TRACKS};
+use state::{SavedState, StateField, STATE_KEY};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -8,6 +11,8 @@ use std::sync::Arc;
 struct LooperParams {
     #[persist = "editor-state"]
     editor_state: Arc<EguiState>,
+    #[persist = "looper-state"]
+    looper_state: StateField,
 }
 
 pub struct RepeatAfterMe {
@@ -18,13 +23,58 @@ pub struct RepeatAfterMe {
 
 impl Default for RepeatAfterMe {
     fn default() -> Self {
+        let shared = Arc::new(Shared::default());
         Self {
             params: Arc::new(LooperParams {
                 editor_state: EguiState::from_size(900, 800),
+                looper_state: StateField(Arc::new(SavedState::new(shared.clone()))),
             }),
-            shared: Arc::new(Shared::default()),
+            shared,
             engine: None,
         }
+    }
+}
+
+impl RepeatAfterMe {
+    fn initialize_engine(&mut self, sample_rate: u32) -> Result<(), String> {
+        let saved = self.params.looper_state.0.clone();
+        let pending = saved.pending();
+        if let Some(Err(error)) = &pending {
+            return Err(error.clone());
+        }
+        if pending.is_none()
+            && self.engine.is_some()
+            && self.shared.sample_rate.load(Ordering::Relaxed) == sample_rate
+        {
+            return Ok(());
+        }
+        self.shared.collect_retired();
+        let source = match &pending {
+            Some(Ok(state)) => Some(state.clone()),
+            _ if self.engine.is_some() => Some(Arc::new(self.shared.capture_session())),
+            _ => None,
+        };
+        let resampled = source
+            .as_ref()
+            .filter(|state| state.sample_rate != sample_rate)
+            .map(|state| state.resampled(sample_rate))
+            .transpose()?;
+        let engine = match resampled.as_ref().or(source.as_deref()) {
+            Some(state) => Engine::from_session_ref(self.shared.clone(), state)?,
+            None => Engine::new(
+                self.shared.clone(),
+                sample_rate,
+                self.shared.seconds.load(Ordering::Relaxed),
+            )?,
+        };
+        if pending.is_some() {
+            self.shared.discard_pending_controls();
+        }
+        self.engine = Some(engine);
+        if let Some(Ok(state)) = pending {
+            saved.applied(&state);
+        }
+        Ok(())
     }
 }
 
@@ -55,6 +105,25 @@ impl Plugin for RepeatAfterMe {
         self.params.clone()
     }
 
+    fn filter_state(state: &mut PluginState) {
+        match state.fields.get(STATE_KEY) {
+            None => {
+                let empty = Shared::default().capture_session();
+                state.fields.insert(
+                    STATE_KEY.into(),
+                    serde_json::to_string(&state::encode(&empty))
+                        .expect("Base64 is a valid JSON string."),
+                );
+            }
+            Some(encoded) if serde_json::from_str::<String>(encoded).is_err() => {
+                state
+                    .fields
+                    .insert(STATE_KEY.into(), "\"Invalid plugin state field\"".into());
+            }
+            _ => {}
+        }
+    }
+
     fn editor(&mut self, _executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         create_egui_editor(
             self.params.editor_state.clone(),
@@ -70,25 +139,16 @@ impl Plugin for RepeatAfterMe {
         config: &BufferConfig,
         _context: &mut impl InitContext<Self>,
     ) -> bool {
-        let rate = config.sample_rate as u32;
-        // Hosts may reinitialize for offline rendering without changing the sample rate.
-        if self.engine.is_some() && self.shared.sample_rate.load(Ordering::Relaxed) == rate {
-            self.shared.online.store(true, Ordering::Relaxed);
-            return true;
-        }
-        self.shared.collect_retired();
-        match Engine::new(
-            self.shared.clone(),
-            rate,
-            self.shared.seconds.load(Ordering::Relaxed),
-        ) {
-            Ok(engine) => {
-                self.engine = Some(engine);
+        match self.initialize_engine(config.sample_rate as u32) {
+            Ok(()) => {
                 self.shared.online.store(true, Ordering::Relaxed);
                 true
             }
             Err(error) => {
-                nih_error!("Cannot initialize looper: {error}");
+                self.params
+                    .looper_state
+                    .0
+                    .report_error(format!("Cannot initialize looper: {error}"));
                 self.shared.online.store(false, Ordering::Relaxed);
                 false
             }
@@ -112,7 +172,7 @@ impl Plugin for RepeatAfterMe {
             }
             return ProcessStatus::Error("The looper is not initialized.");
         };
-        engine.begin_block(context.transport().playing);
+        engine.begin_block_with_frames(context.transport().playing, buffer.samples());
         let mut next_event = context.next_event();
         for (frame, mut channels) in buffer.iter_samples().enumerate() {
             while next_event.is_some_and(|event| event.timing() <= frame as u32) {
@@ -198,6 +258,182 @@ mod exports {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use repeat_after_me::engine::{Action, Command, TrackSettings};
+    use repeat_after_me::session::SessionState;
+    use std::collections::BTreeMap;
+
+    fn example() -> SessionState {
+        let mut state = Shared::default().capture_session();
+        state.sample_rate = 100;
+        state.seconds = 2;
+        for (index, track) in state.tracks.iter_mut().enumerate() {
+            track.settings = TrackSettings {
+                master: index % 2 == 0,
+                threshold: index % 2 != 0,
+                level_db: -12.0 - index as f32,
+            };
+            track.bindings = [
+                Some(60 + index as u16),
+                None,
+                Some(2048 + 128 * index as u16 + 64),
+            ];
+            track.audio = (0..index + 2)
+                .map(|frame| {
+                    let value = (index + frame + 1) as f32 / 16.0;
+                    [value, -value]
+                })
+                .collect();
+        }
+        state
+    }
+
+    fn fields(state: &SessionState) -> BTreeMap<String, String> {
+        BTreeMap::from([(
+            STATE_KEY.into(),
+            serde_json::to_string(&state::encode(state)).unwrap(),
+        )])
+    }
+
+    fn load(plugin: &RepeatAfterMe, fields: BTreeMap<String, String>) {
+        let mut state = PluginState {
+            version: RepeatAfterMe::VERSION.into(),
+            params: Default::default(),
+            fields,
+        };
+        RepeatAfterMe::filter_state(&mut state);
+        plugin.params.deserialize_fields(&state.fields);
+    }
+
+    fn decoded(fields: &BTreeMap<String, String>) -> SessionState {
+        state::decode(&serde_json::from_str::<String>(&fields[STATE_KEY]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn host_state_restores_all_audio_and_controls_into_an_existing_instance() {
+        let mut source = RepeatAfterMe::default();
+        Arc::get_mut(&mut source.params).unwrap().editor_state = EguiState::from_size(1000, 700);
+        load(&source, fields(&example()));
+        source.initialize_engine(100).unwrap();
+        source
+            .shared
+            .send(Command::Trigger(0, Action::Record))
+            .unwrap();
+        source
+            .shared
+            .send(Command::Trigger(0, Action::Start))
+            .unwrap();
+        let engine = source.engine.as_mut().unwrap();
+        engine.begin_block(false);
+        for value in [0.25, 0.5, 0.75] {
+            engine.process_frame([value, -value], [[0.0; 2]; TRACKS]);
+        }
+        engine.publish();
+
+        // Hosts can save suspended plugins, including the completed portion of an active recording.
+        let saved = source.params.serialize_fields();
+        let expected = decoded(&saved);
+        assert_eq!(
+            expected.tracks[0].audio,
+            [[0.25, -0.25], [0.5, -0.5], [0.75, -0.75]]
+        );
+        assert_eq!(expected.tracks[1..], example().tracks[1..]);
+        let mut target = RepeatAfterMe::default();
+        target.initialize_engine(100).unwrap();
+        target.shared.send(Command::Clear(1)).unwrap();
+        target.shared.resize(1).unwrap();
+        load(&target, saved.clone());
+        target.initialize_engine(100).unwrap();
+        assert_eq!(target.shared.capture_session(), expected);
+        assert_eq!(
+            target.params.serialize_fields()["editor-state"],
+            saved["editor-state"]
+        );
+
+        let engine = target.engine.as_mut().unwrap();
+        assert_eq!(engine.process_frame([0.0; 2], [[0.0; 2]; TRACKS]), [0.0; 2]);
+        engine.begin_block(true);
+        let first = expected.tracks.iter().fold([0.0; 2], |sum, track| {
+            [sum[0] + track.audio[0][0], sum[1] + track.audio[0][1]]
+        });
+        assert_eq!(engine.process_frame([0.0; 2], [[0.0; 2]; TRACKS]), first);
+        source
+            .engine
+            .as_mut()
+            .unwrap()
+            .process_frame([1.0, -1.0], [[0.0; 2]; TRACKS]);
+        source.engine.as_ref().unwrap().publish();
+        assert_eq!(decoded(&saved), expected);
+        assert_eq!(
+            decoded(&source.params.serialize_fields()).tracks[0]
+                .audio
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn pending_host_state_survives_failed_activation_and_sample_rate_changes() {
+        let expected = example();
+        let mut plugin = RepeatAfterMe::default();
+        load(&plugin, fields(&expected));
+        assert_eq!(decoded(&plugin.params.serialize_fields()), expected);
+        assert!(plugin.initialize_engine(u32::MAX).is_err());
+        assert_eq!(decoded(&plugin.params.serialize_fields()), expected);
+        plugin.initialize_engine(100).unwrap();
+        assert_eq!(plugin.shared.capture_session(), expected);
+        plugin.engine.as_mut().unwrap().begin_block(true);
+        plugin
+            .engine
+            .as_mut()
+            .unwrap()
+            .process_frame([0.0; 2], [[0.0; 2]; TRACKS]);
+        plugin.initialize_engine(100).unwrap();
+        let next = expected.tracks.iter().fold([0.0; 2], |sum, track| {
+            [sum[0] + track.audio[1][0], sum[1] + track.audio[1][1]]
+        });
+        assert_eq!(
+            plugin
+                .engine
+                .as_mut()
+                .unwrap()
+                .process_frame([0.0; 2], [[0.0; 2]; TRACKS]),
+            next
+        );
+        plugin.initialize_engine(200).unwrap();
+        assert_eq!(
+            plugin.shared.capture_session(),
+            expected.resampled(200).unwrap()
+        );
+        assert_eq!(
+            decoded(&plugin.params.serialize_fields()),
+            expected.resampled(200).unwrap()
+        );
+    }
+
+    #[test]
+    fn malformed_host_states_are_rejected_and_legacy_states_restore_empty() {
+        let mut plugin = RepeatAfterMe::default();
+        let expected = example();
+        load(&plugin, fields(&expected));
+        plugin.initialize_engine(100).unwrap();
+        for invalid in ["{", "42", "\"not valid base64\""] {
+            load(
+                &plugin,
+                BTreeMap::from([(STATE_KEY.into(), invalid.into())]),
+            );
+            assert!(plugin.initialize_engine(100).is_err());
+            assert_eq!(plugin.shared.capture_session(), expected);
+            assert!(plugin
+                .shared
+                .take_error()
+                .unwrap()
+                .contains("Cannot restore plugin state"));
+        }
+        load(&plugin, BTreeMap::new());
+        plugin.initialize_engine(100).unwrap();
+        let empty = Shared::default().capture_session().resampled(100).unwrap();
+        assert_eq!(plugin.shared.capture_session(), empty);
+    }
 
     #[test]
     fn host_midi_matches_standalone_midi() {

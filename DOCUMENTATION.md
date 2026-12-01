@@ -208,16 +208,108 @@ For example, enable **Track 1** through **Track 4** in the host's routing panel.
 Your host must support four stereo auxiliary inputs to expose every separate source.
 For example, use the shared master input when your host cannot route multiple auxiliary buses.
 
+## Plugin state
+
+Both plugin formats save complete recordings and controls inside the host's project or plugin preset.
+Saved controls include input selections, thresholds, MIDI bindings, recording duration, and editor window size.
+For example, save your host project, close it, and reopen it to recover all four loops.
+No external audio files or NSM manager are required.
+For example, moving the project also moves the plugin's recorded audio.
+
+Saving works while playback runs or the host suspends audio processing.
+Saving during recording captures the completed audio available at the snapshot boundary.
+For example, saving midway through a take preserves its recorded beginning without stopping the take.
+Long recordings increase project size and temporarily require additional memory while saving.
+For example, four full 60-second loops contain approximately 88 MiB before host-state encoding at 48,000 samples per second.
+
+Restored loops start stopped and disarmed.
+A running host transport starts them when processing resumes.
+For example, press the host's play button after reopening a stopped project.
+The interface refreshes its controls and waveforms after loading another preset.
+For example, loading a preset restores its threshold sliders while the editor remains open.
+
+The plugin adjusts recorded samples when the host sample rate changes.
+It preserves loop duration using interpolation between neighboring samples.
+For example, reopening a 44,100-sample-per-second project at 48,000 samples per second retains loop timing.
+An unsupported duration or insufficient memory rejects restoration with an error.
+For example, reduce the host sample rate when the recording limit would exceed available storage.
+
+Older projects contain editor settings only.
+They reopen with empty tracks and default controls.
+For example, loading an older preset does not retain loops from the previously loaded preset.
+Invalid saved audio reports an error instead of replacing existing recordings.
+For example, restore the previous project backup after a corrupted-state error.
+
+## RaySession and NSM sessions
+
+The standalone application supports the Non Session Manager protocol, abbreviated NSM.
+For example, RaySession can launch it and save its recorded loops.
+
+Install the standalone executable:
+
+```sh
+cargo install --locked --path crates/standalone
+```
+
+- Start JACK before opening your RaySession project.
+- Add `repeat-after-me` as an NSM application in RaySession.
+- Select its full executable path if RaySession cannot find it.
+- Connect audio and MIDI ports through RaySession's patchbay.
+- Record your loops, finish recording, and save the RaySession project.
+- Close and reopen the project to restore the saved loops.
+
+For example, select `/home/you/.cargo/bin/repeat-after-me` as the executable.
+RaySession supplies `NSM_URL` automatically.
+For example, launch the application through RaySession rather than setting this variable yourself.
+
+The application waits for NSM's open request before creating its JACK client.
+It uses the client identifier supplied by the manager.
+For example, an instance can appear as `repeat_after_me.nABCD` in the patchbay.
+It still makes no automatic audio or MIDI connections.
+For example, let RaySession remember the connections between the looper and your interface.
+
+Session saves include all four stereo recordings, source selections, threshold settings, MIDI bindings, and recording duration.
+For example, restoring a session also restores track 2's separate input selection and learned recording button.
+Restored tracks start stopped and disarmed.
+For example, press **Start** to replay a restored loop.
+An already-running JACK transport starts restored loops when processing begins.
+
+The application stores `session.ram` inside the directory assigned by NSM.
+For example, `repeat_after_me.nABCD/session.ram` contains one instance's complete session.
+The file includes its format version and original sample rate.
+For example, a session recorded at 48,000 samples per second requires JACK to use that rate when reopening.
+The application reports mismatches rather than changing the recording's speed.
+
+Saving copies audio in bounded portions while existing loops continue playing.
+For example, save a finished performance without stopping loop playback.
+The snapshot temporarily needs another set of recording buffers.
+For example, 60-second buffers need approximately 88 MiB of additional memory at 48,000 samples per second.
+
+The manager receives an error if recording is active or session content changes during the snapshot.
+For example, finish a take before saving the RaySession project.
+Failed saves keep the previous session file intact.
+For example, a disk-full error does not replace a previously saved session.
+
+The application reports unsaved changes to the manager.
+For example, learning a MIDI binding marks the session as changed.
+The interface shows the manager name, session name, and save status.
+For example, it displays **Saving...** while the background worker writes the session.
+
+Live session switching and optional window hiding are not advertised.
+For example, the manager restarts the application when switching sessions.
+Closing the application window exits the client.
+For example, save the RaySession project before closing that window.
+Termination signals close the client without displaying a save dialog.
+For example, RaySession can stop the client immediately after completing a save.
+
+An invalid or unreachable `NSM_URL` produces a startup warning and disables session management.
+For example, remove an obsolete `NSM_URL` when launching outside RaySession.
+
 ## Session lifetime and errors
 
-Recordings, routing selections, duration changes, and learned bindings remain in memory for the current application or plugin instance.
-They are not saved to disk or restored with host projects.
-For example, export loop audio through your host before closing an instance.
-The plugin saves its editor window state only.
-For example, reopening its editor preserves the window state without exporting recorded audio.
+Unmanaged standalone instances keep recordings and controls in memory only.
+For example, use RaySession when you need to restore a standalone session.
 
-Changing the plugin sample rate clears recordings because their timing depends on the sample rate.
-For example, changing a project from 44,100 to 48,000 samples per second creates empty recording buffers.
 Restart the standalone application after changing JACK's sample rate.
 For example, close the application, change JACK settings, and launch the application again.
 
@@ -231,8 +323,8 @@ For example, start the JACK server when launch reports that it cannot connect.
 The workspace shares one recording engine and one egui interface between both frontends.
 For example, changing threshold logic in `crates/looper` affects standalone and plugin modes.
 
-- `crates/looper`: recording engine, controls, waveforms, and unit tests.
-- `crates/standalone`: JACK ports, MIDI input, transport, and application window.
+- `crates/looper`: recording engine, controls, waveforms, and versioned session data.
+- `crates/standalone`: JACK ports, MIDI input, NSM lifecycle, session files, and application window.
 - `crates/plugin`: host audio routing, MIDI events, and VST3/CLAP exports.
 - `xtask`: platform-specific plugin bundles.
 
@@ -259,4 +351,6 @@ JACK_DEFAULT_SERVER=ramt_local \
 ```
 
 Stop the dummy server after the test.
-The test checks stereo routing, separate track inputs, MIDI learning, and transport control.
+The test checks stereo routing, separate inputs, MIDI learning, transport, managed client names, and session restoration.
+Protocol tests use a local mock manager without requiring JACK.
+For example, `cargo test -p repeat-after-me-standalone` checks announcement, save replies, dirty notifications, and save errors.

@@ -2,6 +2,7 @@
 
 A four-track stereo audio looper, written in Rust with an egui interface.
 Use JACK audio and MIDI in standalone mode.
+Save standalone sessions through RaySession or another NSM-compatible manager.
 Use your host's audio, MIDI, and transport with the VST3 or CLAP plugin.
 
 ## Installation

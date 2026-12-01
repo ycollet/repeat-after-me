@@ -12,3 +12,9 @@ path = "src/main.rs"
 repeat-after-me.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 jack = { version = "0.13", default-features = false, features = ["log"] }
+rosc = "0.11"
+tempfile = "3"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"

@@ -23,6 +23,7 @@ pub struct LooperUi {
     settings: [TrackSettings; TRACKS],
     seconds: u32,
     error: Option<String>,
+    state_generation: u64,
 }
 
 impl LooperUi {
@@ -37,6 +38,7 @@ impl LooperUi {
                 }
             }),
             seconds: shared.seconds.load(Ordering::Relaxed),
+            state_generation: shared.state_generation.load(Ordering::Acquire),
             shared,
             error: None,
         }
@@ -48,7 +50,27 @@ impl LooperUi {
         }
     }
 
+    pub fn report_error(&mut self, error: impl Into<String>) {
+        self.error = Some(error.into());
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, backend: &str) {
+        let generation = self.shared.state_generation.load(Ordering::Acquire);
+        if generation != self.state_generation {
+            self.settings = array::from_fn(|index| {
+                let view = &self.shared.tracks[index];
+                TrackSettings {
+                    master: view.master.load(Ordering::Relaxed),
+                    threshold: view.threshold.load(Ordering::Relaxed),
+                    level_db: view.level_db.load(),
+                }
+            });
+            self.seconds = self.shared.seconds.load(Ordering::Relaxed);
+            self.state_generation = generation;
+        }
+        while let Some(error) = self.shared.take_error() {
+            self.error = Some(error);
+        }
         self.shared.collect_retired();
         if self.shared.resize_rejected.swap(false, Ordering::Relaxed) {
             self.error =
@@ -235,6 +257,26 @@ impl LooperUi {
 mod tests {
     use super::*;
     use crate::Engine;
+
+    #[test]
+    fn an_open_editor_refreshes_after_restoration_and_displays_state_errors() {
+        let shared = Arc::new(Shared::default());
+        let mut ui = LooperUi::new(shared.clone());
+        let mut state = shared.capture_session();
+        state.sample_rate = 100;
+        state.seconds = 2;
+        state.tracks[1].settings = TrackSettings {
+            master: false,
+            threshold: true,
+            level_db: -12.0,
+        };
+        let _engine = Engine::from_session_ref(shared.clone(), &state).unwrap();
+        shared.report_error("Cannot restore plugin state.".into());
+        let _ = egui::Context::default().run(Default::default(), |ctx| ui.show(ctx, "Test"));
+        assert_eq!(ui.seconds, state.seconds);
+        assert_eq!(ui.settings[1], state.tracks[1].settings);
+        assert_eq!(ui.error.as_deref(), Some("Cannot restore plugin state."));
+    }
 
     #[test]
     fn keyboard_shortcuts_arm_and_start_the_selected_track() {

@@ -1,5 +1,11 @@
+mod nsm;
+mod project;
+
+use nsm::{NsmClient, NsmError, OpenRequest};
+use repeat_after_me::engine::DEFAULT_SECONDS;
+use repeat_after_me::session::SessionState;
 use repeat_after_me::{Engine, LooperUi, MidiEvent, Shared, TRACKS};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 struct Notifications {
@@ -32,14 +38,31 @@ impl jack::NotificationHandler for Notifications {
 
 fn start_audio(
     shared: Arc<Shared>,
+    client_id: Option<&str>,
+    session: Option<SessionState>,
 ) -> Result<jack::AsyncClient<Notifications, impl jack::ProcessHandler>, Box<dyn std::error::Error>>
 {
-    let (client, _) = jack::Client::new("repeat_after_me", jack::ClientOptions::NO_START_SERVER)
-        .map_err(|error| {
+    let options = if client_id.is_some() {
+        jack::ClientOptions::NO_START_SERVER | jack::ClientOptions::USE_EXACT_NAME
+    } else {
+        jack::ClientOptions::NO_START_SERVER
+    };
+    let (client, _) =
+        jack::Client::new(client_id.unwrap_or("repeat_after_me"), options).map_err(|error| {
             format!("Cannot connect to JACK. Start your JACK server first: {error}")
         })?;
     let sample_rate = client.sample_rate();
-    let mut engine = Engine::new(shared.clone(), sample_rate, 60)?;
+    let mut engine = if let Some(session) = session {
+        if session.sample_rate != sample_rate {
+            return Err(format!(
+                "The session uses {} Hz, but JACK uses {sample_rate} Hz. Restart JACK with the saved sample rate.",
+                session.sample_rate,
+            ).into());
+        }
+        Engine::from_session(shared.clone(), session)?
+    } else {
+        Engine::new(shared.clone(), sample_rate, DEFAULT_SECONDS)?
+    };
     let master_l = client.register_port("master_in_L", jack::AudioIn::default())?;
     let master_r = client.register_port("master_in_R", jack::AudioIn::default())?;
     let mut tracks = Vec::with_capacity(TRACKS);
@@ -67,7 +90,7 @@ fn start_audio(
                     return jack::Control::Quit;
                 }
             };
-            engine.begin_block(playing);
+            engine.begin_block_with_frames(playing, scope.n_frames() as usize);
             let master = [master_l.as_slice(scope), master_r.as_slice(scope)];
             let inputs: [[&[f32]; 2]; TRACKS] = std::array::from_fn(|track| {
                 [
@@ -112,11 +135,76 @@ fn start_audio(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|argument| argument == "--help" || argument == "-h") {
-        println!("Repeat After Me\n\nStart JACK, then run repeat-after-me.\nConnect master_in_L/R, track_1_in_L/R through track_4_in_L/R,\nmidi_in, and out_L/R using your JACK connection manager.");
+        println!("Repeat After Me\n\nStart JACK, then run repeat-after-me.\nConnect master_in_L/R, track_1_in_L/R through track_4_in_L/R,\nmidi_in, and out_L/R using your JACK connection manager.\n\nWhen NSM_URL is set, the application joins the session manager.\nThe manager controls the session directory and JACK client name.");
         return Ok(());
     }
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        signal_hook::flag::register(signal, shutdown.clone())?;
+    }
+    let mut nsm = match std::env::var("NSM_URL") {
+        Ok(url) => {
+            let executable = std::env::args()
+                .next()
+                .ok_or("The executable name is unavailable.")?;
+            match NsmClient::connect(&url, &executable, &shutdown) {
+                Ok(client) => Some(client),
+                Err(error) => {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    eprintln!("NSM is unavailable: {error}\nStarting without session management.");
+                    None
+                }
+            }
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => {
+            eprintln!("Cannot read NSM_URL: {error}\nStarting without session management.");
+            None
+        }
+    };
+    let request = if let Some(client) = &mut nsm {
+        match client.wait_open(&shutdown) {
+            Ok(request) => Some(request),
+            Err(_) if shutdown.load(Ordering::Relaxed) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
     let shared = Arc::new(Shared::default());
-    let active = start_audio(shared.clone())?;
+    let state = if let Some(request) = &request {
+        let result = load_session(request);
+        match result {
+            Ok(state) => state,
+            Err(error) => {
+                if let Some(client) = &nsm {
+                    client.open_failed(&error)?;
+                }
+                return Err(error.message.into());
+            }
+        }
+    } else {
+        None
+    };
+    let active = match start_audio(
+        shared.clone(),
+        request.as_ref().map(|request| request.client_id.as_str()),
+        state,
+    ) {
+        Ok(active) => active,
+        Err(error) => {
+            if let Some(client) = &nsm {
+                client.open_failed(&NsmError::new(nsm::ERR_GENERAL, error.to_string()))?;
+            }
+            return Err(error);
+        }
+    };
+    if let (Some(client), Some(request)) = (&mut nsm, request) {
+        client.opened(request, shared.revision.load(Ordering::Relaxed))?;
+    }
     let ui_shared = shared.clone();
     let result = eframe::run_native(
         "Repeat After Me",
@@ -126,7 +214,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Box::new(move |_| {
             Ok(Box::new(Application {
-                ui: LooperUi::new(ui_shared),
+                ui: LooperUi::new(ui_shared.clone()),
+                shared: ui_shared,
+                nsm,
+                shutdown,
             }))
         }),
     );
@@ -135,12 +226,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result.map_err(|error| format!("Cannot open the application window: {error}").into())
 }
 
+fn load_session(request: &OpenRequest) -> Result<Option<SessionState>, NsmError> {
+    std::fs::create_dir_all(&request.path).map_err(|error| {
+        NsmError::new(
+            nsm::ERR_CREATE_FAILED,
+            format!("Cannot create the session directory: {error}"),
+        )
+    })?;
+    project::load(&request.path).map_err(|error| {
+        NsmError::new(
+            nsm::ERR_BAD_PROJECT,
+            format!("Cannot load the session: {error}"),
+        )
+    })
+}
+
 struct Application {
     ui: LooperUi,
+    shared: Arc<Shared>,
+    nsm: Option<NsmClient>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl eframe::App for Application {
     fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
+        if self.shutdown.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            return;
+        }
+        if let Some(client) = &mut self.nsm {
+            if let Err(error) = client.poll(&self.shared) {
+                self.ui.report_error(error);
+            }
+            eframe::egui::TopBottomPanel::top("session-manager").show(ctx, |ui| {
+                let status = if client.is_saving() {
+                    "Saving..."
+                } else if client.is_dirty(&self.shared) {
+                    "Unsaved changes"
+                } else {
+                    "Saved"
+                };
+                ui.label(format!(
+                    "{} | {} | {status}",
+                    client.manager, client.display_name
+                ));
+            });
+        }
         self.ui.show(ctx, "JACK audio and MIDI");
     }
 }
@@ -171,9 +302,13 @@ mod tests {
             "Use a dedicated JACK server named ramt_<suffix>."
         );
         let shared = Arc::new(Shared::default());
-        let looper = start_audio(shared.clone()).unwrap();
         let (driver, _) =
             jack::Client::new("looper_test_driver", jack::ClientOptions::NO_START_SERVER).unwrap();
+        driver.transport().stop().unwrap();
+        wait_for(|| driver.transport().query_state().unwrap() == jack::TransportState::Stopped);
+        let client_name = "repeat_after_me.nTEST";
+        let looper = start_audio(shared.clone(), Some(client_name), None).unwrap();
+        assert_eq!(looper.as_client().name(), client_name);
         let mut source_l = driver
             .register_port("source_L", jack::AudioOut::default())
             .unwrap();
@@ -234,14 +369,14 @@ mod tests {
             client
                 .connect_ports_by_name(
                     &format!("looper_test_driver:{from}"),
-                    &format!("repeat_after_me:{to}"),
+                    &format!("{client_name}:{to}"),
                 )
                 .unwrap();
         }
         for channel in ["L", "R"] {
             client
                 .connect_ports_by_name(
-                    &format!("repeat_after_me:out_{channel}"),
+                    &format!("{client_name}:out_{channel}"),
                     &format!("looper_test_driver:sink_{channel}"),
                 )
                 .unwrap();
@@ -284,8 +419,31 @@ mod tests {
         wait_for(|| shared.tracks[0].state.load(Ordering::Relaxed) == 1);
         wait_for(|| captured_output() == [-0.25, 0.125]);
         assert_eq!(midi_errors.load(Ordering::Relaxed), 0);
+        let (state, _) = shared.snapshot(Duration::from_secs(5)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        project::save(directory.path(), &state).unwrap();
+        drop(state);
+        let original_length = shared.tracks[0].length.load(Ordering::Relaxed);
         client.transport().stop().unwrap();
         driver.deactivate().unwrap();
         looper.deactivate().unwrap();
+        let restored_shared = Arc::new(Shared::default());
+        let restored = start_audio(
+            restored_shared.clone(),
+            Some(client_name),
+            project::load(directory.path()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored.as_client().name(), client_name);
+        assert_eq!(
+            restored_shared.tracks[0].length.load(Ordering::Relaxed),
+            original_length,
+        );
+        assert_eq!(
+            restored_shared.binding_label(0, Action::Stop),
+            "Ch 1 Note 60"
+        );
+        assert!(!restored_shared.tracks[1].master.load(Ordering::Relaxed));
+        restored.deactivate().unwrap();
     }
 }
