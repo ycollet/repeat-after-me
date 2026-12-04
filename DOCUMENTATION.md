@@ -172,8 +172,62 @@ For example, stop one track while the other tracks continue.
 Transport changes apply at audio block boundaries.
 Incoming MIDI actions apply at their sample offsets within each block.
 For example, a MIDI start event halfway through a block begins recording at that point.
-There is no tempo quantization or time stretching.
-For example, changing host tempo does not change an existing loop's duration.
+Transport does not supply the shared matching tempo.
+For example, changing host tempo does not change the application's **Shared tempo** value.
+
+## Automatic tempo matching
+
+Each track has an optional **Match tempo** checkbox, disabled by default.
+The application analyzes completed recordings for a regular beat.
+The first reliable detection sets **Shared tempo**, even when that track's checkbox remains disabled.
+For example, recording a steady drum phrase at 120 beats per minute sets the shared tempo near 120.
+
+- Record your reference phrase and finish the recording.
+- Enable **Match tempo** on another track.
+- Record a rhythmic phrase on that track.
+- Adjust **Shared tempo** to change the tempo of all enabled tracks.
+
+For example, a phrase recorded at 90 beats per minute can follow a shared tempo of 120.
+The application stretches enabled loops without changing their musical pitch.
+For example, a recorded A note stays an A when the loop becomes shorter.
+Tracks without **Match tempo** retain their original timing.
+For example, leave a sustained drone unchecked while adjusting a drum loop.
+
+Tempo analysis and stretching run outside the audio callback.
+Existing audio continues playing until the adjusted version becomes available.
+For example, a long loop can continue at its previous tempo while the interface displays **Analyzing / adjusting tempo...**.
+Changing the shared tempo rebuilds enabled loops from their original recordings.
+For example, repeatedly changing between 100 and 120 does not repeatedly stretch an already processed copy.
+Disabling **Match tempo** returns to the original recording.
+For example, uncheck it to hear the phrase at its recorded speed.
+
+The interface shows each detected tempo and reports uncertain analysis.
+Detection works best with several clear, evenly spaced beats.
+For example, record at least four seconds of steady percussion before finishing the take.
+Silence, sustained notes, irregular rhythms, and very short phrases might not produce a reliable tempo.
+For example, an unrecognized phrase keeps playing unchanged and displays **No reliable beat detected**.
+Detection can confuse a beat with its double or half tempo.
+For example, check the displayed value before using a complex rhythm as your reference.
+
+Shared tempo accepts 40 through 240 beats per minute.
+The adjusted loop must fit within the active maximum recording duration.
+For example, slowing an eight-second loop to sixteen seconds requires a recording limit of at least sixteen seconds.
+Changing the recording limit still clears all tracks.
+For example, choose a sufficient limit before recording.
+Large tempo changes can introduce audible stretching artifacts.
+For example, prefer small corrections when preserving drum attacks matters.
+Processing needs additional memory for copied and adjusted audio.
+For example, four adjusted 60-second loops can use another 88 MiB at 48,000 samples per second.
+
+Matching changes tempo, not beat alignment or recording boundaries.
+For example, record complete beats to avoid an uneven repeat at the loop boundary.
+Changing shared tempo preserves each playing loop's relative position rather than restarting all tracks.
+For example, adjusting the tempo halfway through a loop keeps playback near its midpoint.
+
+Host projects and NSM sessions preserve shared tempo, track checkboxes, and original recordings.
+For example, reopening a project rebuilds adjusted versions in the background without altering saved source audio.
+Older saved sessions still open with tempo matching disabled.
+For example, a project saved before this feature plays its loops at their original speeds.
 
 ## Building and installing plugins
 
@@ -211,7 +265,7 @@ For example, use the shared master input when your host cannot route multiple au
 ## Plugin state
 
 Both plugin formats save complete recordings and controls inside the host's project or plugin preset.
-Saved controls include input selections, thresholds, MIDI bindings, recording duration, and editor window size.
+Saved controls include input selections, thresholds, MIDI bindings, recording duration, shared tempo, tempo matching, and editor window size.
 For example, save your host project, close it, and reopen it to recover all four loops.
 No external audio files or NSM manager are required.
 For example, moving the project also moves the plugin's recorded audio.
@@ -268,7 +322,7 @@ For example, an instance can appear as `repeat_after_me.nABCD` in the patchbay.
 It still makes no automatic audio or MIDI connections.
 For example, let RaySession remember the connections between the looper and your interface.
 
-Session saves include all four stereo recordings, source selections, threshold settings, MIDI bindings, and recording duration.
+Session saves include all recordings, source selections, thresholds, MIDI bindings, recording duration, shared tempo, and tempo matching.
 For example, restoring a session also restores track 2's separate input selection and learned recording button.
 Restored tracks start stopped and disarmed.
 For example, press **Start** to replay a restored loop.

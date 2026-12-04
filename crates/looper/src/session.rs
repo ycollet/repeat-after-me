@@ -1,9 +1,10 @@
 use crate::engine::{recording_frames, TrackSettings, TRACKS};
+use crate::tempo;
 use std::array;
 use std::io::{self, Read, Write};
 
 const MAGIC: &[u8; 8] = b"RAMLOOP\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Debug, PartialEq)]
 pub struct SessionTrack {
@@ -16,6 +17,7 @@ pub struct SessionTrack {
 pub struct SessionState {
     pub sample_rate: u32,
     pub seconds: u32,
+    pub tempo_bpm: f32,
     pub tracks: [SessionTrack; TRACKS],
 }
 
@@ -36,6 +38,7 @@ impl SessionState {
         let mut state = Self {
             sample_rate,
             seconds: self.seconds,
+            tempo_bpm: self.tempo_bpm,
             tracks: array::from_fn(|index| SessionTrack {
                 settings: self.tracks[index].settings,
                 bindings: self.tracks[index].bindings,
@@ -89,12 +92,16 @@ impl SessionState {
         Ok(Self {
             sample_rate,
             seconds,
+            tempo_bpm: 0.0,
             tracks,
         })
     }
 
     pub fn validate(&self) -> Result<(), String> {
         let frames = recording_frames(self.sample_rate, self.seconds)?;
+        if !tempo::valid_tempo(self.tempo_bpm) {
+            return Err("The session contains an invalid shared tempo.".into());
+        }
         for track in &self.tracks {
             if track.audio.len() > frames {
                 return Err("A saved loop exceeds the recording duration.".into());
@@ -125,10 +132,12 @@ impl SessionState {
         writer.write_all(&VERSION.to_le_bytes())?;
         writer.write_all(&self.sample_rate.to_le_bytes())?;
         writer.write_all(&self.seconds.to_le_bytes())?;
+        writer.write_all(&self.tempo_bpm.to_le_bytes())?;
         for track in &self.tracks {
             writer.write_all(&[
                 u8::from(track.settings.master),
                 u8::from(track.settings.threshold),
+                u8::from(track.settings.tempo_sync),
             ])?;
             writer.write_all(&track.settings.level_db.to_le_bytes())?;
             for binding in track.bindings {
@@ -148,15 +157,22 @@ impl SessionState {
         if &read_bytes::<8>(reader)? != MAGIC {
             return Err(invalid("This file is not a Repeat After Me session."));
         }
-        if u32::from_le_bytes(read_bytes(reader)?) != VERSION {
+        let version = u32::from_le_bytes(read_bytes(reader)?);
+        if !(1..=VERSION).contains(&version) {
             return Err(invalid("This session file version is not supported."));
         }
         let sample_rate = u32::from_le_bytes(read_bytes(reader)?);
         let seconds = u32::from_le_bytes(read_bytes(reader)?);
+        let tempo_bpm = if version >= 2 {
+            f32::from_le_bytes(read_bytes(reader)?)
+        } else {
+            0.0
+        };
         let capacity = recording_frames(sample_rate, seconds).map_err(invalid)?;
         let mut state = Self {
             sample_rate,
             seconds,
+            tempo_bpm,
             tracks: array::from_fn(|_| SessionTrack {
                 settings: TrackSettings::default(),
                 bindings: [None; 3],
@@ -171,6 +187,17 @@ impl SessionState {
             track.settings = TrackSettings {
                 master: flags[0] != 0,
                 threshold: flags[1] != 0,
+                tempo_sync: if version >= 2 {
+                    let [flag] = read_bytes(reader)?;
+                    if flag > 1 {
+                        return Err(invalid(
+                            "The session contains an invalid tempo matching flag.",
+                        ));
+                    }
+                    flag != 0
+                } else {
+                    false
+                },
                 level_db: f32::from_le_bytes(read_bytes(reader)?),
             };
             for binding in &mut track.bindings {
@@ -215,7 +242,9 @@ mod tests {
             master: false,
             threshold: true,
             level_db: -12.0,
+            tempo_sync: true,
         };
+        state.tempo_bpm = 120.0;
         state.tracks[0].bindings = [Some(60), None, Some(2048 + 64)];
         state
     }
@@ -228,6 +257,8 @@ mod tests {
         let restored = SessionState::read_from(&mut Cursor::new(bytes)).unwrap();
         assert_eq!(restored.sample_rate, 10);
         assert_eq!(restored.seconds, 1);
+        assert_eq!(restored.tempo_bpm, 120.0);
+        assert!(restored.tracks[0].settings.tempo_sync);
         assert_eq!(restored.tracks[0].audio, state.tracks[0].audio);
         assert!(!restored.tracks[0].settings.master);
         assert!(restored.tracks[0].settings.threshold);
@@ -245,10 +276,10 @@ mod tests {
         invalid_header[0] = 0;
         assert!(SessionState::read_from(&mut Cursor::new(invalid_header)).is_err());
         let mut unsupported = bytes.clone();
-        unsupported[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        unsupported[8..12].copy_from_slice(&3_u32.to_le_bytes());
         assert!(SessionState::read_from(&mut Cursor::new(unsupported)).is_err());
         let mut oversized = bytes.clone();
-        oversized[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        oversized[37..45].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(SessionState::read_from(&mut Cursor::new(oversized)).is_err());
         bytes.push(0);
         assert!(SessionState::read_from(&mut Cursor::new(bytes)).is_err());
@@ -258,6 +289,28 @@ mod tests {
         state.tracks[0].bindings[0] = None;
         state.tracks[0].audio[0][0] = f32::NAN;
         assert!(state.write_to(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn reads_original_sessions_without_enabling_tempo_matching() {
+        let mut bytes = b"RAMLOOP\0".to_vec();
+        for value in [1_u32, 100, 1] {
+            bytes.extend(value.to_le_bytes());
+        }
+        for index in 0..TRACKS {
+            bytes.extend([1, 0]);
+            bytes.extend((-24.0_f32).to_le_bytes());
+            bytes.extend([255; 6]);
+            bytes.extend(1_u64.to_le_bytes());
+            bytes.extend((index as f32).to_le_bytes());
+            bytes.extend((-(index as f32)).to_le_bytes());
+        }
+        let state = SessionState::read_from(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(state.tempo_bpm, 0.0);
+        for (index, track) in state.tracks.iter().enumerate() {
+            assert!(!track.settings.tempo_sync);
+            assert_eq!(track.audio, [[index as f32, -(index as f32)]]);
+        }
     }
 
     #[test]

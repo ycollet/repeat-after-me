@@ -35,6 +35,7 @@ impl LooperUi {
                     master: view.master.load(Ordering::Relaxed),
                     threshold: view.threshold.load(Ordering::Relaxed),
                     level_db: view.level_db.load(),
+                    tempo_sync: view.tempo_sync.load(Ordering::Relaxed),
                 }
             }),
             seconds: shared.seconds.load(Ordering::Relaxed),
@@ -63,6 +64,7 @@ impl LooperUi {
                     master: view.master.load(Ordering::Relaxed),
                     threshold: view.threshold.load(Ordering::Relaxed),
                     level_db: view.level_db.load(),
+                    tempo_sync: view.tempo_sync.load(Ordering::Relaxed),
                 }
             });
             self.seconds = self.shared.seconds.load(Ordering::Relaxed);
@@ -122,6 +124,19 @@ impl LooperUi {
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                let active = self.shared.tempo_bpm.load();
+                ui.label("Shared tempo:");
+                if active == 0.0 {
+                    ui.label("Waiting for the first rhythmic loop");
+                }
+                let mut bpm = if active > 0.0 { active } else { 120.0 };
+                if ui.add(egui::DragValue::new(&mut bpm).range(40.0..=240.0)
+                    .speed(0.1).max_decimals(1).suffix(" beats/min")).changed()
+                {
+                    self.send(Command::SetTempo(bpm));
+                }
+            });
             let sample_rate = self.shared.sample_rate.load(Ordering::Relaxed).max(1);
             ui.small(format!(
                 "Active limit: {} s | {} Hz | Record arms, then Start records. Record again finishes.",
@@ -151,6 +166,7 @@ impl LooperUi {
             let state = self.shared.tracks[index].state.load(Ordering::Relaxed);
             let armed = self.shared.tracks[index].armed.load(Ordering::Relaxed);
             let length = self.shared.tracks[index].length.load(Ordering::Relaxed);
+            let playback_length = self.shared.tracks[index].playback_length.load(Ordering::Relaxed);
             let state_name = match state {
                 1 => "Stopped",
                 2 => "Playing",
@@ -162,7 +178,7 @@ impl LooperUi {
                 ui.strong(format!("Track {}", index + 1));
                 ui.label(format!(
                     "{state_name} | {:.2} s",
-                    length as f32 / sample_rate as f32
+                    playback_length as f32 / sample_rate as f32
                 ));
                 if armed {
                     ui.colored_label(Color32::LIGHT_RED, "ARMED");
@@ -204,6 +220,9 @@ impl LooperUi {
             ui.horizontal_wrapped(|ui| {
                 changed |= ui.checkbox(&mut settings.master, "Master").changed();
                 changed |= ui.checkbox(&mut settings.threshold, "Thresh").changed();
+                changed |= ui.checkbox(&mut settings.tempo_sync, "Match tempo")
+                    .on_hover_text("Detect this loop's tempo and match the shared tempo without changing pitch.")
+                    .changed();
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut settings.level_db, -60.0..=0.0).text("Level (dBFS)"),
@@ -217,6 +236,19 @@ impl LooperUi {
                 self.send(Command::Configure(index, settings));
             }
             let view = &self.shared.tracks[index];
+            ui.horizontal(|ui| {
+                let bpm = view.detected_bpm.load();
+                if bpm > 0.0 {
+                    ui.small(format!("Detected: {bpm:.1} beats/min"));
+                }
+                match view.tempo_status.load(Ordering::Relaxed) {
+                    1 => { ui.small("Analyzing / adjusting tempo..."); }
+                    3 => { ui.small("No reliable beat detected; original audio plays."); }
+                    4 => { ui.colored_label(Color32::YELLOW, "Cannot match tempo; original audio plays."); }
+                    2 if self.settings[index].tempo_sync => { ui.small("Tempo matched"); }
+                    _ => {}
+                }
+            });
             let (rect, _) = ui
                 .allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
             let painter = ui.painter_at(rect);
@@ -241,8 +273,8 @@ impl LooperUi {
                     );
                 }
                 if state == 2 {
-                    let position = view.position.load(Ordering::Relaxed).min(length);
-                    let x = rect.left() + position as f32 / length as f32 * rect.width();
+                    let position = view.position.load(Ordering::Relaxed).min(playback_length);
+                    let x = rect.left() + position as f32 / playback_length.max(1) as f32 * rect.width();
                     painter.line_segment(
                         [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                         Stroke::new(1.0_f32, Color32::WHITE),
@@ -269,6 +301,7 @@ mod tests {
             master: false,
             threshold: true,
             level_db: -12.0,
+            tempo_sync: true,
         };
         let _engine = Engine::from_session_ref(shared.clone(), &state).unwrap();
         shared.report_error("Cannot restore plugin state.".into());

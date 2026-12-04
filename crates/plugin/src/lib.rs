@@ -266,11 +266,13 @@ mod tests {
         let mut state = Shared::default().capture_session();
         state.sample_rate = 100;
         state.seconds = 2;
+        state.tempo_bpm = 120.0;
         for (index, track) in state.tracks.iter_mut().enumerate() {
             track.settings = TrackSettings {
                 master: index % 2 == 0,
                 threshold: index % 2 != 0,
                 level_db: -12.0 - index as f32,
+                tempo_sync: index % 2 != 0,
             };
             track.bindings = [
                 Some(60 + index as u16),

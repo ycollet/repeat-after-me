@@ -36,6 +36,7 @@ mod tests {
         SessionState {
             sample_rate: 100,
             seconds: 2,
+            tempo_bpm: 120.0,
             tracks: std::array::from_fn(|index| SessionTrack {
                 settings: TrackSettings::default(),
                 bindings: [Some(60 + index as u16), None, None],

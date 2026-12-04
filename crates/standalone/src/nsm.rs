@@ -484,6 +484,7 @@ mod tests {
                     master: false,
                     threshold: true,
                     level_db: -18.0,
+                    tempo_sync: false,
                 },
             ))
             .unwrap();

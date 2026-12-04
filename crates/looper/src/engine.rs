@@ -1,5 +1,6 @@
 use crate::session::SessionState;
 use crate::session::SessionTrack;
+use crate::tempo;
 use arc_swap::ArcSwapOption;
 use crossbeam_queue::ArrayQueue;
 use std::array;
@@ -53,6 +54,7 @@ pub struct TrackSettings {
     pub master: bool,
     pub threshold: bool,
     pub level_db: f32,
+    pub tempo_sync: bool,
 }
 
 impl Default for TrackSettings {
@@ -61,6 +63,7 @@ impl Default for TrackSettings {
             master: true,
             threshold: false,
             level_db: -24.0,
+            tempo_sync: false,
         }
     }
 }
@@ -103,6 +106,7 @@ pub enum Command {
     Learn(Option<(usize, Action)>),
     ClearBinding(usize, Action),
     Clear(usize),
+    SetTempo(f32),
 }
 
 pub struct TrackView {
@@ -116,6 +120,11 @@ pub struct TrackView {
     pub master: AtomicBool,
     pub threshold: AtomicBool,
     pub level_db: AtomicSample,
+    pub tempo_sync: AtomicBool,
+    pub detected_bpm: AtomicSample,
+    pub tempo_status: AtomicUsize,
+    pub playback_length: AtomicUsize,
+    audio_generation: AtomicU64,
 }
 
 impl Default for TrackView {
@@ -131,6 +140,11 @@ impl Default for TrackView {
             master: AtomicBool::new(true),
             threshold: AtomicBool::new(false),
             level_db: AtomicSample::new(-24.0),
+            tempo_sync: AtomicBool::new(false),
+            detected_bpm: AtomicSample::new(0.0),
+            tempo_status: AtomicUsize::new(0),
+            playback_length: AtomicUsize::new(0),
+            audio_generation: AtomicU64::new(0),
         }
     }
 }
@@ -147,6 +161,7 @@ pub struct Shared {
     pub xruns: AtomicUsize,
     pub revision: AtomicU64,
     pub state_generation: AtomicU64,
+    pub tempo_bpm: AtomicSample,
     state_sequence: AtomicU64,
     state_writers: AtomicUsize,
     recordings: ArcSwapOption<Storage>,
@@ -159,6 +174,8 @@ pub struct Shared {
     snapshot_results: ArrayQueue<Box<Snapshot>>,
     snapshot_busy: AtomicBool,
     snapshot_abandoned: AtomicBool,
+    tempo_results: [ArrayQueue<Box<TempoUpdate>>; TRACKS],
+    tempo_retired: ArrayQueue<Box<TempoUpdate>>,
 }
 
 impl Default for Shared {
@@ -175,6 +192,7 @@ impl Default for Shared {
             xruns: AtomicUsize::new(0),
             revision: AtomicU64::new(0),
             state_generation: AtomicU64::new(0),
+            tempo_bpm: AtomicSample::new(0.0),
             state_sequence: AtomicU64::new(0),
             state_writers: AtomicUsize::new(0),
             recordings: ArcSwapOption::empty(),
@@ -187,11 +205,136 @@ impl Default for Shared {
             snapshot_results: ArrayQueue::new(1),
             snapshot_busy: AtomicBool::new(false),
             snapshot_abandoned: AtomicBool::new(false),
+            tempo_results: array::from_fn(|_| ArrayQueue::new(1)),
+            tempo_retired: ArrayQueue::new(16),
         }
     }
 }
 
 impl Shared {
+    fn tempo_key(&self, index: usize) -> TempoKey {
+        TempoKey {
+            generation: self.tracks[index].audio_generation.load(Ordering::Acquire),
+            sync: self.tracks[index].tempo_sync.load(Ordering::Relaxed),
+            target: self.tempo_bpm.load().to_bits(),
+        }
+    }
+
+    fn capture_recording(&self, index: usize, key: TempoKey) -> Option<RecordingCopy> {
+        let sequence = self.state_sequence.load(Ordering::SeqCst);
+        if sequence & 1 != 0 {
+            return None;
+        }
+        let storage = self.recordings.load_full()?;
+        let view = &self.tracks[index];
+        if !matches!(view.state.load(Ordering::Acquire), 1 | 2) || self.tempo_key(index) != key {
+            return None;
+        }
+        let length = view.length.load(Ordering::Acquire);
+        let audio = storage.audio[index]
+            .get(..length)?
+            .iter()
+            .map(AtomicFrame::load)
+            .collect();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        (self.state_sequence.load(Ordering::SeqCst) == sequence && self.tempo_key(index) == key)
+            .then_some(RecordingCopy {
+                audio,
+                sample_rate: storage.sample_rate,
+                capacity: storage.capacity(),
+            })
+    }
+
+    fn start_tempo_worker(shared: &Arc<Self>) -> Result<TempoWorker, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let weak = Arc::downgrade(shared);
+        let spawned = std::thread::Builder::new()
+            .name("looper-tempo".into())
+            .spawn(move || {
+                let mut handled = [None; TRACKS];
+                let mut detected = [None; TRACKS];
+                loop {
+                    if stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(shared) = weak.upgrade() else { return };
+                    while shared.tempo_retired.pop().is_some() {}
+                    for index in 0..TRACKS {
+                        let view = &shared.tracks[index];
+                        let key = shared.tempo_key(index);
+                        if handled[index] == Some(key)
+                            || view.length.load(Ordering::Acquire) == 0
+                            || !matches!(view.state.load(Ordering::Acquire), 1 | 2)
+                            || shared.tempo_results[index].is_full()
+                        {
+                            continue;
+                        }
+                        let Some(recording) = shared.capture_recording(index, key) else {
+                            continue;
+                        };
+                        view.tempo_status.store(1, Ordering::Relaxed);
+                        let bpm = match detected[index] {
+                            Some((generation, bpm)) if generation == key.generation => bpm,
+                            _ => {
+                                let bpm = tempo::detect(&recording.audio, recording.sample_rate);
+                                detected[index] = Some((key.generation, bpm));
+                                bpm
+                            }
+                        };
+                        let cancelled =
+                            || shared.tempo_key(index) != key || stopped.load(Ordering::Acquire);
+                        if cancelled() {
+                            continue;
+                        }
+                        let mut update = Box::new(TempoUpdate {
+                            key,
+                            bpm: bpm.unwrap_or(0.0),
+                            status: if bpm.is_some() { 2 } else { 3 },
+                            audio: None,
+                        });
+                        if let Some(bpm) =
+                            bpm.filter(|_| key.sync && f32::from_bits(key.target) != 0.0)
+                        {
+                            let target = f32::from_bits(key.target);
+                            if (bpm - target).abs() > 0.001 {
+                                match tempo::stretch(
+                                    &recording.audio,
+                                    recording.sample_rate,
+                                    bpm,
+                                    target,
+                                    recording.capacity,
+                                    cancelled,
+                                ) {
+                                    Ok(Some(audio)) => update.audio = Some(audio),
+                                    Ok(None) => continue,
+                                    Err(error) => {
+                                        if !cancelled() {
+                                            shared.report_error(format!(
+                                                "Track {}: {error}",
+                                                index + 1
+                                            ));
+                                        }
+                                        update.status = 4;
+                                    }
+                                }
+                            }
+                        }
+                        if !cancelled() && shared.tempo_results[index].push(update).is_ok() {
+                            handled[index] = Some(key);
+                        }
+                    }
+                    drop(shared);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+        let handle = spawned.map_err(|error| format!("Cannot start tempo processing: {error}"))?;
+        Ok(TempoWorker {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
     pub fn send(&self, command: Command) -> Result<(), &'static str> {
         let track = match &command {
             Command::Trigger(track, _)
@@ -199,12 +342,16 @@ impl Shared {
             | Command::ClearBinding(track, _)
             | Command::Clear(track) => Some(*track),
             Command::Learn(target) => target.map(|(track, _)| track),
+            Command::SetTempo(_) => None,
         };
         if track.is_some_and(|track| track >= TRACKS) {
             return Err("The selected track does not exist.");
         }
         if matches!(&command, Command::Configure(_, settings) if !settings.level_db.is_finite()) {
             return Err("The recording threshold must be a finite number.");
+        }
+        if matches!(&command, Command::SetTempo(bpm) if !tempo::valid_tempo(*bpm) || *bpm == 0.0) {
+            return Err("Use a tempo between 40 and 240 beats per minute.");
         }
         self.commands
             .push(command)
@@ -276,6 +423,7 @@ impl Shared {
             }
             let storage = self.recordings.load_full();
             let mut state = SessionState {
+                tempo_bpm: self.tempo_bpm.load(),
                 sample_rate: storage.as_ref().map_or_else(
                     || self.sample_rate.load(Ordering::Relaxed),
                     |storage| storage.sample_rate,
@@ -291,6 +439,7 @@ impl Shared {
                             master: view.master.load(Ordering::Relaxed),
                             threshold: view.threshold.load(Ordering::Relaxed),
                             level_db: view.level_db.load(),
+                            tempo_sync: view.tempo_sync.load(Ordering::Relaxed),
                         },
                         bindings: view.bindings.each_ref().map(|binding| {
                             let key = binding.load(Ordering::Relaxed);
@@ -474,6 +623,8 @@ struct Track {
     position: usize,
     envelope: f32,
     peaks: [f32; WAVE_BINS],
+    generation: u64,
+    playback_length: usize,
 }
 
 impl Default for Track {
@@ -486,6 +637,8 @@ impl Default for Track {
             position: 0,
             envelope: 0.0,
             peaks: [0.0; WAVE_BINS],
+            generation: 0,
+            playback_length: 0,
         }
     }
 }
@@ -498,6 +651,8 @@ pub struct Engine {
     transport_playing: bool,
     envelope_decay: f32,
     snapshot: Option<Box<Snapshot>>,
+    processed: [Option<Box<TempoUpdate>>; TRACKS],
+    _tempo_worker: TempoWorker,
 }
 
 struct Snapshot {
@@ -509,9 +664,120 @@ struct Snapshot {
     error: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TempoKey {
+    generation: u64,
+    sync: bool,
+    target: u32,
+}
+
+struct RecordingCopy {
+    audio: Vec<[f32; 2]>,
+    sample_rate: u32,
+    capacity: usize,
+}
+
+struct TempoUpdate {
+    key: TempoKey,
+    bpm: f32,
+    status: usize,
+    audio: Option<Vec<[f32; 2]>>,
+}
+
+struct TempoWorker {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TempoWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Plugin libraries must not unload while their background code is still running.
+        if self
+            .handle
+            .take()
+            .is_some_and(|handle| handle.join().is_err())
+        {
+            eprintln!("The tempo processing worker terminated unexpectedly.");
+        }
+    }
+}
+
 impl Engine {
+    fn playback_length(&self, index: usize) -> usize {
+        let track = &self.tracks[index];
+        self.processed[index]
+            .as_ref()
+            .filter(|result| result.key.generation == track.generation && track.settings.tempo_sync)
+            .and_then(|result| result.audio.as_ref())
+            .map_or(track.length, Vec::len)
+    }
+
+    fn refresh_playback_positions(&mut self) {
+        let mut changed = false;
+        for index in 0..TRACKS {
+            if self.processed[index]
+                .as_ref()
+                .is_some_and(|update| update.key.generation != self.tracks[index].generation)
+                && !self.shared.tempo_retired.is_full()
+            {
+                assert!(self
+                    .shared
+                    .tempo_retired
+                    .push(self.processed[index].take().unwrap())
+                    .is_ok());
+            }
+            let length = self.playback_length(index);
+            let track = &mut self.tracks[index];
+            if track.playback_length != length {
+                if track.playback_length > 0 && length > 0 {
+                    track.position = (track.position as f64 * length as f64
+                        / track.playback_length as f64)
+                        as usize
+                        % length;
+                }
+                track.playback_length = length;
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn update_tempo(&mut self) {
+        if self.shared.tempo_results.iter().all(ArrayQueue::is_empty) {
+            return;
+        }
+        let _write = StateWriteGuard::new(&self.shared);
+        for index in 0..TRACKS {
+            if self.shared.tempo_retired.is_full() {
+                break;
+            }
+            let Some(update) = self.shared.tempo_results[index].pop() else {
+                continue;
+            };
+            if update.key != self.shared.tempo_key(index) {
+                assert!(self.shared.tempo_retired.push(update).is_ok());
+                continue;
+            }
+            let view = &self.shared.tracks[index];
+            view.detected_bpm.store(update.bpm);
+            view.tempo_status.store(update.status, Ordering::Relaxed);
+            if self.shared.tempo_bpm.load() == 0.0 && update.bpm > 0.0 {
+                self.shared.tempo_bpm.store(update.bpm);
+                self.shared.revision.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(old) = self.processed[index].replace(update) {
+                // The worker reclaims stretched audio, including when the editor is closed.
+                assert!(self.shared.tempo_retired.push(old).is_ok());
+            }
+        }
+    }
+
     pub fn new(shared: Arc<Shared>, sample_rate: u32, seconds: u32) -> Result<Self, String> {
         let storage = Arc::new(Storage::new(sample_rate, seconds)?);
+        let tempo_worker = Shared::start_tempo_worker(&shared)?;
         let _write = StateWriteGuard::new(&shared);
         shared.sample_rate.store(sample_rate, Ordering::Relaxed);
         shared.capacity.store(storage.capacity(), Ordering::Relaxed);
@@ -521,10 +787,12 @@ impl Engine {
             tracks: array::from_fn(|index| {
                 let view = &shared.tracks[index];
                 Track {
+                    generation: view.audio_generation.fetch_add(1, Ordering::AcqRel) + 1,
                     settings: TrackSettings {
                         master: view.master.load(Ordering::Relaxed),
                         threshold: view.threshold.load(Ordering::Relaxed),
                         level_db: view.level_db.load(),
+                        tempo_sync: view.tempo_sync.load(Ordering::Relaxed),
                     },
                     ..Track::default()
                 }
@@ -533,10 +801,16 @@ impl Engine {
             transport_playing: false,
             envelope_decay: (-1.0 / (0.01 * sample_rate as f32)).exp(),
             snapshot: None,
+            processed: array::from_fn(|_| None),
+            _tempo_worker: tempo_worker,
             shared,
         };
         for track in 0..TRACKS {
             engine.reset_waveform(track);
+            engine.shared.tracks[track].detected_bpm.store(0.0);
+            engine.shared.tracks[track]
+                .tempo_status
+                .store(0, Ordering::Relaxed);
         }
         engine.shared.recordings.store(Some(engine.storage.clone()));
         engine.publish();
@@ -551,6 +825,7 @@ impl Engine {
         state.validate()?;
         let _write = StateWriteGuard::new(&shared);
         let mut engine = Self::new(shared, state.sample_rate, state.seconds)?;
+        engine.shared.tempo_bpm.store(state.tempo_bpm);
         let bucket_size = engine.storage.capacity().div_ceil(WAVE_BINS);
         for (index, saved) in state.tracks.iter().enumerate() {
             let track = &mut engine.tracks[index];
@@ -600,6 +875,8 @@ impl Engine {
             || !self.shared.commands.is_empty()
             || transport_playing != self.transport_playing;
         if !changed {
+            self.update_tempo();
+            self.refresh_playback_positions();
             self.advance_snapshot(block_frames);
             return;
         }
@@ -654,6 +931,10 @@ impl Engine {
                     }
                 }
                 Command::Clear(track) if track < TRACKS => self.clear(track),
+                Command::SetTempo(bpm) if self.shared.tempo_bpm.load() != bpm => {
+                    self.shared.tempo_bpm.store(bpm);
+                    self.shared.revision.fetch_add(1, Ordering::Relaxed);
+                }
                 _ => {}
             }
         }
@@ -674,6 +955,8 @@ impl Engine {
         }
         self.publish();
         drop(write);
+        self.update_tempo();
+        self.refresh_playback_positions();
         self.advance_snapshot(block_frames);
     }
 
@@ -688,6 +971,7 @@ impl Engine {
         if !snapshot.started {
             snapshot.started = true;
             snapshot.revision = self.shared.revision.load(Ordering::Relaxed);
+            snapshot.state.tempo_bpm = self.shared.tempo_bpm.load();
             if snapshot.state.sample_rate != self.storage.sample_rate
                 || snapshot.state.seconds != self.storage.seconds
             {
@@ -810,11 +1094,21 @@ impl Engine {
                     }
                 }
                 State::Playing if track.length > 0 => {
-                    let frame = self.storage.audio[index][track.position].load();
+                    let rendered = self.processed[index]
+                        .as_ref()
+                        .filter(|result| {
+                            result.key.generation == track.generation && track.settings.tempo_sync
+                        })
+                        .and_then(|result| result.audio.as_ref());
+                    let length = rendered.map_or(track.length, Vec::len);
+                    let frame = rendered.map_or_else(
+                        || self.storage.audio[index][track.position % track.length].load(),
+                        |audio| audio[track.position % length],
+                    );
                     for (sample, value) in output.iter_mut().zip(frame) {
                         *sample += value;
                     }
-                    track.position = (track.position + 1) % track.length;
+                    track.position = (track.position + 1) % length;
                 }
                 _ => {}
             }
@@ -823,7 +1117,7 @@ impl Engine {
     }
 
     pub fn publish(&self) {
-        for (track, view) in self.tracks.iter().zip(&self.shared.tracks) {
+        for (index, (track, view)) in self.tracks.iter().zip(&self.shared.tracks).enumerate() {
             view.armed.store(track.armed, Ordering::Relaxed);
             view.length.store(track.length, Ordering::Release);
             view.position.store(track.position, Ordering::Relaxed);
@@ -832,7 +1126,11 @@ impl Engine {
             view.threshold
                 .store(track.settings.threshold, Ordering::Relaxed);
             view.level_db.store(track.settings.level_db);
-            view.state.store(track.state as usize, Ordering::Relaxed);
+            view.tempo_sync
+                .store(track.settings.tempo_sync, Ordering::Relaxed);
+            view.playback_length
+                .store(self.playback_length(index), Ordering::Relaxed);
+            view.state.store(track.state as usize, Ordering::Release);
         }
     }
 
@@ -898,6 +1196,10 @@ impl Engine {
         revision.fetch_add(1, Ordering::Relaxed);
         track.state = State::Recording;
         track.length = 0;
+        track.generation = view.audio_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        track.playback_length = 0;
+        view.detected_bpm.store(0.0);
+        view.tempo_status.store(0, Ordering::Relaxed);
         view.length.store(0, Ordering::Release);
         track.position = 0;
         track.peaks.fill(0.0);
@@ -917,8 +1219,16 @@ impl Engine {
         self.shared.revision.fetch_add(1, Ordering::Relaxed);
         self.tracks[index] = Track {
             settings: self.tracks[index].settings,
+            generation: self.shared.tracks[index]
+                .audio_generation
+                .fetch_add(1, Ordering::AcqRel)
+                + 1,
             ..Track::default()
         };
+        self.shared.tracks[index].detected_bpm.store(0.0);
+        self.shared.tracks[index]
+            .tempo_status
+            .store(0, Ordering::Relaxed);
         self.reset_waveform(index);
         self.publish();
     }
@@ -980,6 +1290,137 @@ mod tests {
         engine.process_frame([value, -value], [[0.25, 0.5]; TRACKS])
     }
 
+    fn wait_for_tempo(engine: &mut Engine, ready: impl Fn(&Engine) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready(engine) {
+            assert!(
+                Instant::now() < deadline,
+                "Tempo processing did not finish."
+            );
+            engine.begin_block(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn per_track_tempo_matching_follows_the_first_loop_and_remains_nondestructive() {
+        let shared = Arc::new(Shared::default());
+        let mut state = SessionState::prepare(8000, 12).unwrap();
+        for track in &mut state.tracks {
+            track.audio.clear();
+        }
+        state.tracks[0].audio = tempo::tests::clicks(120.0, 8, 8000);
+        state.tracks[1].audio = tempo::tests::clicks(90.0, 8, 8000);
+        state.tracks[1].settings.tempo_sync = true;
+        let mut engine = Engine::from_session_ref(shared.clone(), &state).unwrap();
+        wait_for_tempo(&mut engine, |engine| {
+            engine.processed[1]
+                .as_ref()
+                .is_some_and(|update| update.audio.is_some())
+        });
+        assert!((shared.tempo_bpm.load() - 120.0).abs() < 1.0);
+        assert_eq!(engine.playback_length(0), state.tracks[0].audio.len());
+        assert!((engine.playback_length(1) as isize - 48000).abs() < 100);
+        let saved = shared.capture_session();
+        assert_eq!(saved.tracks, state.tracks);
+        assert_eq!(saved.tempo_bpm, shared.tempo_bpm.load());
+
+        let mut settings = state.tracks[1].settings;
+        settings.tempo_sync = false;
+        shared.send(Command::Configure(1, settings)).unwrap();
+        engine.begin_block(false);
+        assert_eq!(engine.playback_length(1), 64000);
+        settings.tempo_sync = true;
+        shared.send(Command::Configure(1, settings)).unwrap();
+        shared.send(Command::SetTempo(150.0)).unwrap();
+        engine.begin_block(false);
+        wait_for_tempo(&mut engine, |engine| {
+            engine.processed[1].as_ref().is_some_and(|update| {
+                update.key.target == 150_f32.to_bits() && update.audio.is_some()
+            })
+        });
+        assert!((engine.playback_length(1) as isize - 38400).abs() < 100);
+        assert_eq!(
+            shared.capture_session().tracks[1].audio,
+            state.tracks[1].audio
+        );
+        let rendered_length = engine.processed[1]
+            .as_ref()
+            .unwrap()
+            .audio
+            .as_ref()
+            .unwrap()
+            .len();
+        engine.trigger(1, Action::Start);
+        let first = engine.processed[1]
+            .as_ref()
+            .unwrap()
+            .audio
+            .as_ref()
+            .unwrap()[0];
+        assert_eq!(engine.process_frame([0.0; 2], [[0.0; 2]; TRACKS]), first);
+        assert_eq!(
+            shared.tracks[1].playback_length.load(Ordering::Relaxed),
+            rendered_length
+        );
+        shared.send(Command::Clear(1)).unwrap();
+        engine.begin_block(false);
+        assert_eq!(engine.playback_length(1), 0);
+        assert!(engine.processed[1].is_none());
+    }
+
+    #[test]
+    fn uncertain_beats_and_unsupported_stretching_keep_the_original_audio() {
+        let shared = Arc::new(Shared::default());
+        let mut state = SessionState::prepare(8000, 8).unwrap();
+        for track in &mut state.tracks {
+            track.audio.clear();
+            track.settings.tempo_sync = true;
+        }
+        state.tempo_bpm = 40.0;
+        state.tracks[0].audio = tempo::tests::clicks(120.0, 6, 8000);
+        state.tracks[1].audio = vec![[0.0; 2]; 24000];
+        let mut engine = Engine::from_session_ref(shared.clone(), &state).unwrap();
+        wait_for_tempo(&mut engine, |_| {
+            shared.tracks[0].tempo_status.load(Ordering::Relaxed) == 4
+                && shared.tracks[1].tempo_status.load(Ordering::Relaxed) == 3
+        });
+        assert_eq!(engine.playback_length(0), 48000);
+        assert_eq!(engine.playback_length(1), 24000);
+        assert_eq!(shared.capture_session(), state);
+        assert!(shared
+            .take_error()
+            .unwrap()
+            .contains("maximum recording duration"));
+        assert!(shared.send(Command::SetTempo(f32::NAN)).is_err());
+        assert!(shared.send(Command::SetTempo(0.0)).is_err());
+        assert!(shared.send(Command::SetTempo(300.0)).is_err());
+    }
+
+    #[test]
+    fn rerecording_rejects_stale_background_audio() {
+        let (shared, mut engine) = setup();
+        engine.trigger(0, Action::Record);
+        engine.trigger(0, Action::Start);
+        frame(&mut engine, 0.25);
+        engine.trigger(0, Action::Stop);
+        let stale = Box::new(TempoUpdate {
+            key: shared.tempo_key(0),
+            bpm: 120.0,
+            status: 2,
+            audio: Some(vec![[1.0; 2]; 10]),
+        });
+        engine.trigger(0, Action::Record);
+        engine.trigger(0, Action::Start);
+        assert!(shared.tempo_results[0].push(stale).is_ok());
+        frame(&mut engine, 0.5);
+        engine.trigger(0, Action::Stop);
+        engine.begin_block(false);
+        assert!(engine.processed[0].is_none());
+        assert_eq!(shared.tempo_bpm.load(), 0.0);
+        assert_eq!(shared.capture_session().tracks[0].audio, [[0.5, -0.5]]);
+    }
+
     #[test]
     fn recording_requires_arm_then_start_and_loops_in_stereo() {
         let (_, mut engine) = setup();
@@ -1006,6 +1447,7 @@ mod tests {
             master: false,
             threshold: true,
             level_db: -6.0,
+            tempo_sync: false,
         };
         engine.trigger(1, Action::Record);
         engine.trigger(1, Action::Start);
@@ -1198,7 +1640,9 @@ mod tests {
             track.audio = vec![[0.125, -0.25]; 40_000];
         }
         state.tracks[2].settings.master = false;
+        state.tracks[2].settings.tempo_sync = true;
         state.tracks[2].bindings[0] = Some(60);
+        state.tempo_bpm = 128.0;
         let mut engine = Engine::from_session(shared.clone(), state).unwrap();
         assert!(engine
             .tracks
@@ -1224,6 +1668,8 @@ mod tests {
         assert_eq!(state.tracks[0].audio[39_999], [0.125, -0.25]);
         assert!(!state.tracks[2].settings.master);
         assert_eq!(state.tracks[2].bindings[0], Some(60));
+        assert!(state.tracks[2].settings.tempo_sync);
+        assert_eq!(state.tempo_bpm, 128.0);
         let restored = Engine::from_session(Arc::new(Shared::default()), state).unwrap();
         assert!(restored
             .tracks
